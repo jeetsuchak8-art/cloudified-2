@@ -1,0 +1,57 @@
+name: Publish Cloudified 2 release
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Successful Manual iOS build run ID
+        required: true
+        type: string
+      tag:
+        description: Release tag name
+        required: true
+        default: v1.0-cloudified2
+        type: string
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Download built IPA artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id }}
+        run: |
+          mkdir -p dist
+          gh run download "$RUN_ID" -R "${{ github.repository }}" -n "Cloudified-build-$RUN_ID" -D dist
+          ls -lh dist
+          cp dist/Cloudified-unsigned.ipa dist/Cloudified2-unsigned.ipa
+          sed 's/Cloudified-unsigned\.ipa/Cloudified2-unsigned.ipa/' dist/Cloudified-unsigned.ipa.sha256 > dist/Cloudified2-unsigned.ipa.sha256
+          (cd dist && sha256sum -c Cloudified2-unsigned.ipa.sha256)
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          RUN_ID: ${{ inputs.run_id }}
+        run: |
+          gh release create "$TAG" dist/Cloudified2-unsigned.ipa dist/Cloudified2-unsigned.ipa.sha256 \
+            -R "${{ github.repository }}" \
+            --title "Cloudified 2 (v1.0, build 2)" \
+            --notes "Side-by-side build of Voryn-Labs/Cloudified (MIT) from Actions run $RUN_ID with Google Photos upload speedups for FlareStore / compatible IPA signers.
+
+          - Display name: **Cloudified 2**
+          - Bundle ID: \`com.vorynlabs.cloudified2\` (installs alongside original Cloudified; isolated Keychain & background URLSession ID)
+          - Minimum iOS: 26.0 (unsigned IPA — sign with FlareStore)
+
+          ### Google Photos speedups (Settings → Google Photos → Upload speed)
+          - **Parallel uploads** (\`1 / 2 / 4\`, default **4**): raises \`httpMaximumConnectionsPerHost\` from 1 to 4 and expands the parallel queue byte budget to 256 MiB.
+          - **Fast completion finalization:** commits finished background transfers directly without triggering full lane recovery or extra \`validateReadAccess()\` RPCs.
+          - **Single exact duplicate check:** skips the redundant second \`remoteMediaKey\` check right after \`inspect()\` (exact SHA-1 duplicate checking remains ON for every photo/video).
+          - **Skip metadata index wait** (default ON): avoids stalling uploads 2 pages at a time on \`googleIndexPending\`.
+          - **Re-verify hash before upload** (default OFF): skips re-reading freshly exported files from disk before upload (checks regular file, non-symlink, and exact byte count).
+          - **Prefetching enabled:** overlaps PhotoKit export of the next original with active OS background transfers."
