@@ -154,7 +154,7 @@ public struct SystemKeychainBackend: KeychainStoreBackend {
 /// Items are protected with `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` and bound
 /// by explicit validated private profile references rather than display names or token hashes.
 public final class KeychainCredentialStore: Sendable {
-    public static let defaultService = "com.vorynlabs.cloudified.credentials"
+    public static let defaultService = "com.vorynlabs.cloudified2.credentials"
 
     private let service: String
     private let backend: any KeychainStoreBackend

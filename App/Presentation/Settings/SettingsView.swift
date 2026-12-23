@@ -178,7 +178,7 @@ public struct SettingsView: View {
                 ShareLink(item: CloudifiedSupport.source) { MenuRow(title: "Share Voryn Labs source", symbol: "square.and.arrow.up") }
             }
         }
-        .cloudifiedList().navigationTitle("About Cloudified").navigationBarTitleDisplayMode(.inline)
+        .cloudifiedList().navigationTitle("About Cloudified 2").navigationBarTitleDisplayMode(.inline)
     }
 
     private var googlePhotosSettings: some View {
@@ -194,6 +194,28 @@ public struct SettingsView: View {
                 }
                 Button(state.isGoogleConnected ? "Change account" : "Connect Google Photos") { linkSheet = .google }
                     .disabled(!controlsAvailable)
+            }
+            Section {
+                Picker("Parallel uploads", selection: Binding(
+                    get: { state.googleParallelUploads },
+                    set: { environment.setGoogleParallelUploads($0) }
+                )) {
+                    ForEach(GoogleUploadConcurrency.allCases) { option in
+                        Text(option.title).tag(option)
+                    }
+                }
+                Toggle("Skip metadata index wait", isOn: Binding(
+                    get: { state.googleSkipMetadataIndex },
+                    set: { environment.setGoogleSkipMetadataIndex($0) }
+                ))
+                Toggle("Re-verify hash before upload", isOn: Binding(
+                    get: { state.googleVerifyUploadHash },
+                    set: { environment.setGoogleVerifyUploadHash($0) }
+                ))
+            } header: {
+                Text("Upload speed")
+            } footer: {
+                Text("Higher parallelism speeds up photo batches using up to 4 concurrent connections. Lower it to 1 or 2 if Google rate-limits your account. Skipping metadata wait uploads immediately using exact SHA-1 duplicate checks. Skipping upload re-hash avoids re-reading freshly exported files from disk.")
             }
             if let error = state.googleAuthErrorMessage {
                 Section("Connection issue") { IssueBlock(message: error) }

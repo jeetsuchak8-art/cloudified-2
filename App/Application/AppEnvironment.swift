@@ -80,6 +80,8 @@ public final class AppEnvironment: ObservableObject {
     var sourceStatusTask: Task<Void, Never>?
     var recoveryWake: Set<Provider> = []
     var recoveryTasks: [Provider: Task<Void, Never>] = [:]
+    var googleFinalizationTask: Task<Void, Never>?
+    var googleFinalizationWake = false
     var sourceProducer: DemandSourceProducer?
     var planningCursors: [UUID: Int64] = [:]
     var planningEpoch = 0
@@ -188,6 +190,12 @@ public final class AppEnvironment: ObservableObject {
         if UserDefaults.standard.object(forKey: "CloudifiedWiFiOnly") != nil {
             settingsState.isWiFiOnlyEnabled = UserDefaults.standard.bool(forKey: "CloudifiedWiFiOnly")
         }
+        if let raw = UserDefaults.standard.object(forKey: "CloudifiedGoogleParallelUploads") as? Int,
+           let value = GoogleUploadConcurrency(rawValue: raw) {
+            settingsState.googleParallelUploads = value
+        }
+        settingsState.googleSkipMetadataIndex = UserDefaults.standard.object(forKey: "CloudifiedGoogleSkipMetadataIndex") == nil || UserDefaults.standard.bool(forKey: "CloudifiedGoogleSkipMetadataIndex")
+        settingsState.googleVerifyUploadHash = UserDefaults.standard.bool(forKey: "CloudifiedGoogleVerifyUploadHash")
         settingsState.automaticBackup = UserDefaults.standard.object(forKey: "CloudifiedAutomaticBackup") == nil || UserDefaults.standard.bool(forKey: "CloudifiedAutomaticBackup")
         settingsState.notificationsEnabled = BackupNotifications.enabled
         settingsState.pauseInLowPower = UserDefaults.standard.bool(forKey: "CloudifiedPauseLowPower")
@@ -208,7 +216,7 @@ public final class AppEnvironment: ObservableObject {
     deinit {
         for task in observers + telegramObservers { task.cancel() }
         automaticStartTask?.cancel(); bootstrapTask?.cancel(); backupExecutionTask?.cancel(); libraryAccessTask?.cancel(); refreshTask?.cancel()
-        backgroundExpirationTask?.cancel(); providerEnableTask?.cancel()
+        backgroundExpirationTask?.cancel(); providerEnableTask?.cancel(); googleFinalizationTask?.cancel()
         policyTask?.cancel(); retryTask?.cancel(); cleanupTask?.cancel(); sourceStatusTask?.cancel()
         for task in recoveryTasks.values { task.cancel() }
         failurePageTask?.cancel(); logPageTask?.cancel(); runPageTask?.cancel()
@@ -221,6 +229,9 @@ public final class AppEnvironment: ObservableObject {
             try await exportStore?.removeStale()
             if pausedByUser { try await backupEngine?.pause() }
         } catch { await report(error, provider: nil) }
+        await googleAdapter?.configureSpeed(maxConcurrent: settingsState.googleParallelUploads.rawValue,
+            skipMetadataIndex: settingsState.googleSkipMetadataIndex,
+            verifyFileHash: settingsState.googleVerifyUploadHash)
         await establishStartupInventory()
         // Readiness belongs to each destination. A slow remote history scan must
         // not hold the healthy provider behind a global bootstrap await.
@@ -241,7 +252,7 @@ public final class AppEnvironment: ObservableObject {
             observers.append(Task { [weak self] in
                 for await _ in googleBackground.events {
                     self?.scheduleThrottledRefresh()
-                    if self?.isForeground == true { self?.requestRecovery(.google, force: true) }
+                    if self?.isForeground == true { self?.finalizeGoogleTransfers() }
                     else { self?.backgroundTransferWake() }
                 }
             })
@@ -327,4 +338,68 @@ public final class AppEnvironment: ObservableObject {
         scheduleThrottledRefresh()
     }
     func explain(_ failure: SafeFailure) -> String { FailureExplanation.message(failure) }
+    public func setGoogleParallelUploads(_ value: GoogleUploadConcurrency) {
+        settingsState.googleParallelUploads = value
+        UserDefaults.standard.set(value.rawValue, forKey: "CloudifiedGoogleParallelUploads")
+        syncGoogleSpeedSettings()
+        if backupRequested && !pausedByUser { requestDrain() }
+    }
+    public func setGoogleSkipMetadataIndex(_ enabled: Bool) {
+        settingsState.googleSkipMetadataIndex = enabled
+        UserDefaults.standard.set(enabled, forKey: "CloudifiedGoogleSkipMetadataIndex")
+        syncGoogleSpeedSettings()
+    }
+    public func setGoogleVerifyUploadHash(_ enabled: Bool) {
+        settingsState.googleVerifyUploadHash = enabled
+        UserDefaults.standard.set(enabled, forKey: "CloudifiedGoogleVerifyUploadHash")
+        syncGoogleSpeedSettings()
+    }
+    private func syncGoogleSpeedSettings() {
+        let concurrency = settingsState.googleParallelUploads.rawValue
+        let skipMetadata = settingsState.googleSkipMetadataIndex
+        let verifyHash = settingsState.googleVerifyUploadHash
+        Task { [weak self] in
+            await self?.googleAdapter?.configureSpeed(maxConcurrent: concurrency,
+                skipMetadataIndex: skipMetadata, verifyFileHash: verifyHash)
+        }
+    }
+    func finalizeGoogleTransfers() {
+        guard bootstrapComplete, startupInventoryCompleted, allowedNetwork,
+              policyGate == nil, !shuttingDown, commandProvider == nil,
+              recoveryTasks[.google] == nil else {
+            requestRecovery(.google, force: true)
+            return
+        }
+        if googleFinalizationTask != nil { googleFinalizationWake = true; return }
+        googleFinalizationWake = false
+        googleFinalizationTask = Task { [weak self] in
+            guard let self else { return }
+            defer { self.googleFinalizationTask = nil }
+            var busyRetries = 0
+            while !Task.isCancelled && !self.shuttingDown {
+                self.googleFinalizationWake = false
+                guard let outcome = await self.googleAdapter?.finalizeCompletedTransfers() else { return }
+                switch outcome {
+                case .busy:
+                    busyRetries += 1
+                    if busyRetries >= 25 {
+                        self.requestRecovery(.google, force: true)
+                        return
+                    }
+                    do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
+                case .confirmed:
+                    busyRetries = 0
+                    self.scheduleThrottledRefresh()
+                    if self.backupRequested && !self.pausedByUser { self.requestDrain() }
+                    if !self.googleFinalizationWake { return }
+                case .needsRecovery:
+                    self.requestRecovery(.google, force: true)
+                    return
+                case .idle:
+                    busyRetries = 0
+                    if !self.googleFinalizationWake { return }
+                }
+            }
+        }
+    }
 }

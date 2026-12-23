@@ -57,6 +57,9 @@ public struct SettingsViewState: Equatable, Sendable {
     public var isTelegramEnabled: Bool
     public var isWiFiOnlyEnabled: Bool
     public var livePhotoFallback: LivePhotoFallbackOption
+    public var googleParallelUploads: GoogleUploadConcurrency = .four
+    public var googleSkipMetadataIndex: Bool = true
+    public var googleVerifyUploadHash: Bool = false
 
     public var isGoogleConnected: Bool
     public var googleAccountEmail: String?
@@ -109,5 +112,21 @@ public struct SettingsViewState: Equatable, Sendable {
         self.isConnectingTelegram = isConnectingTelegram
         self.telegramAuthErrorMessage = telegramAuthErrorMessage
         self.isSettlingTelegram = isSettlingTelegram
+    }
+}
+
+/// Concurrency cap for Google Photos background uploads.
+public enum GoogleUploadConcurrency: Int, CaseIterable, Identifiable, Sendable {
+    case one = 1
+    case two = 2
+    case four = 4
+
+    public var id: Int { rawValue }
+    public var title: String {
+        switch self {
+        case .one: return "1 (Single)"
+        case .two: return "2 (Balanced)"
+        case .four: return "4 (Fast)"
+        }
     }
 }

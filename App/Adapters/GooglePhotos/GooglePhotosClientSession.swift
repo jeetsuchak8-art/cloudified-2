@@ -154,6 +154,25 @@ actor GooglePhotosClientSession {
         }
     }
 
+    /// Starts a Google upload session after the caller has already verified remote absence,
+    /// avoiding a duplicate hash-check RPC while keeping vendored GPMCClient.swift untouched.
+    func startVerifiedUpload(file: URL, filename: String, modified: Date?, hash: Data, byteCount: Int64,
+                             stillHash: Data?, phase: @escaping @Sendable (UploadPhase) -> Void,
+                             context: EventContext? = nil) async throws -> PreparedUpload {
+        return try await traced(.googleUploadPreparation, owner: context) {
+            let client = try self.requireClient()
+            guard hash.count == 20, byteCount > 0 else {
+                throw GPMCError(kind: .malformed, message: "Invalid verified original.")
+            }
+            if let stillHash, try await client.remoteMediaKey(sha1: stillHash) == nil {
+                throw GPMCError(kind: .pairedPhotoMissing, message: "Paired still is not present.")
+            }
+            phase(.preparing)
+            return try await client.startUploadSession(file: file, filename: filename, modified: modified,
+                                                       hash: hash, size: UInt64(byteCount), phase: phase)
+        }
+    }
+
     /// Prepares an upload session for a standard photo or video original.
     func prepareUpload(
         file: URL,

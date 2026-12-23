@@ -193,6 +193,8 @@ import CloudifiedCore
 actor GoogleQueueHarness {
  private static let queueLimit = 4
  private static let queueBytes: Int64 = 64 * 1024 * 1024
+ private var effectiveQueueLimit: Int { Self.queueLimit }
+ private var effectiveQueueBytes: Int64 { Self.queueBytes }
  let ledger:Ledger, background:QueueInventoryBoundary?
  var busy=false
  init(_ ledger:Ledger,_ background:QueueInventoryBoundary){self.ledger=ledger;self.background=background}
@@ -227,6 +229,7 @@ actor GoogleSettlementHarness {
 actor ReceiptRecoveryHarness {
  let ledger:Ledger, session:ReceiptRecoveryBoundary, background:QueueInventoryBoundary?
  private var busy=false
+ private var skipMetadataIndexWait=false
  private var contextLookupFails=false
  func failContextLookup(){contextLookupFails=true}
  func contextJob(_ id:UUID) async throws -> JobRecord {
@@ -243,7 +246,7 @@ actor ReceiptRecoveryHarness {
  func checkLibraryCandidate(_ destination:Destination,resource:ResourceRequirement,acceptedOriginals:Set<String>) async throws -> SafeFailure? {nil}
 """ + section(google, '    private struct State:', '    let session:')
     + section(google, '    func inspect(', '    func upload(')
-    + google[google.index('    private func reserveCommit('):].replace('ledger.job(checkpoint.jobID)', 'contextJob(checkpoint.jobID)'))
+    + section(google, '    private func reserveCommit(', '\nextension GooglePhotosProviderAdapter').replace('ledger.job(checkpoint.jobID)', 'contextJob(checkpoint.jobID)'))
 gpmc = (ROOT / 'App/Adapters/GooglePhotos/GPMCClient.swift').read_text()
 (out / 'ActualHTTPFailure.swift').write_text('import Foundation\nimport CloudifiedCore\n'
     + section(gpmc, 'struct GoogleStatus:', '/// Current-request evidence')

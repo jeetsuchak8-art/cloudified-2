@@ -4,10 +4,22 @@ import CloudifiedCore
 /// Original/non-quota wire behavior comes from pinned PhotosBackup. This actor
 /// adds verified account scope and durable acceptance evidence. Core owns media retries.
 actor GooglePhotosProviderAdapter: ProviderAdapter {
+    enum FinalizeOutcome: Sendable { case busy, idle, confirmed(Int), needsRecovery }
     nonisolated let provider = Provider.google
-    nonisolated var prefetchesNextOriginal: Bool { false }
+    nonisolated var prefetchesNextOriginal: Bool { true }
     private static let queueLimit = 4
     private static let queueBytes: Int64 = 64 * 1024 * 1024
+    private static let parallelQueueBytes: Int64 = 256 * 1024 * 1024
+    private var maxConcurrentUploads = 4
+    private var skipMetadataIndexWait = true
+    private var verifyFileHashBeforeUpload = false
+    private var effectiveQueueLimit: Int { min(Self.queueLimit, max(1, maxConcurrentUploads)) }
+    private var effectiveQueueBytes: Int64 { maxConcurrentUploads <= 1 ? Self.queueBytes : Self.parallelQueueBytes }
+    func configureSpeed(maxConcurrent: Int, skipMetadataIndex: Bool, verifyFileHash: Bool) {
+        maxConcurrentUploads = min(Self.queueLimit, max(1, maxConcurrent))
+        skipMetadataIndexWait = skipMetadataIndex
+        verifyFileHashBeforeUpload = verifyFileHash
+    }
     private struct Scope: Codable, Equatable { let version: Int; let subject: String }
     private struct State: Codable {
         var prepared: [PreparedUpload?]
@@ -41,7 +53,7 @@ actor GooglePhotosProviderAdapter: ProviderAdapter {
     /// queue/storage budgets. Other terminal, oversized or paired work must settle.
     private func queuedBytes(_ requested: Destination) async throws -> Int64? {
         let retained = try await ledger.retainedTransfers(destinationID: requested.id, limit: 8)
-        guard retained.count < Self.queueLimit else { return nil }
+        guard retained.count < effectiveQueueLimit else { return nil }
         if let background {
             let readers = try await background.activeTransferIDs()
             guard readers.isSubset(of: Set(retained.map(\.id))) else { return nil }
@@ -61,7 +73,7 @@ actor GooglePhotosProviderAdapter: ProviderAdapter {
             default: return nil
             }
             let size = transfer.resource.originals[0].byteCount
-            guard size >= 0, size <= Self.queueBytes - bytes else { return nil }
+            guard size >= 0, size <= effectiveQueueBytes - bytes else { return nil }
             bytes += size
         }
         return bytes
@@ -72,7 +84,7 @@ actor GooglePhotosProviderAdapter: ProviderAdapter {
         guard job.plan.resources.count == 1, let resource = job.plan.resources.first,
               resource.originals.count == 1 else { return false }
         let size = resource.originals[0].byteCount
-        return size >= 0 && size <= Self.queueBytes - bytes
+        return size >= 0 && size <= effectiveQueueBytes - bytes
     }
     func cancelOwnedTransfers() async throws {
         guard let background else { return }
@@ -332,7 +344,7 @@ actor GooglePhotosProviderAdapter: ProviderAdapter {
                 let phase: ProviderCheckpointPhase = state.mediaKeys.contains(where: { $0 != nil }) ? .partial : .rejected
                 try await save(checkpoint.jobID, requested, resource, checkpoint.transferID, phase, state)
             }
-            if let failure = try await checkLibraryCandidate(requested, resource: resource, acceptedOriginals: acceptedOriginals) { return .unknown(failure) }
+            if !skipMetadataIndexWait, let failure = try await checkLibraryCandidate(requested, resource: resource, acceptedOriginals: acceptedOriginals) { return .unknown(failure) }
             await libraryEvent(.googleHashMiss, requested)
             return .verifiedAbsent
         } catch { return presenceFailure(error) }
@@ -392,23 +404,39 @@ actor GooglePhotosProviderAdapter: ProviderAdapter {
                     continue // This component already has acceptance evidence.
                 }
                 let original = resource.originals[index]
-                let integrityStarted = ProcessInfo.processInfo.systemUptime
-                let measured = try await ProviderSupport.hashFile(input.url)
-                try? await ledger.appendEvent(.setupTrace, context: EventContext(origin: provider.origin,
-                    destinationID: job.destination.id, jobID: job.id, resourceID: resource.id,
-                    diagnostic: DiagnosticDetail(stage: .originalIntegrityCheck, status: .succeeded, correlationID: transferID)),
-                    decision: .proceed, duration: ProcessInfo.processInfo.systemUptime - integrityStarted, bytes: measured.byteCount)
-                guard measured.sha256 == original.sha256, measured.sha1 == original.sha1,
-                      measured.byteCount == original.byteCount, input.byteCount == original.byteCount,
+                if verifyFileHashBeforeUpload {
+                    let integrityStarted = ProcessInfo.processInfo.systemUptime
+                    let measured = try await ProviderSupport.hashFile(input.url)
+                    try? await ledger.appendEvent(.setupTrace, context: EventContext(origin: provider.origin,
+                        destinationID: job.destination.id, jobID: job.id, resourceID: resource.id,
+                        diagnostic: DiagnosticDetail(stage: .originalIntegrityCheck, status: .succeeded, correlationID: transferID)),
+                        decision: .proceed, duration: ProcessInfo.processInfo.systemUptime - integrityStarted, bytes: measured.byteCount)
+                    guard measured.sha256 == original.sha256, measured.sha1 == original.sha1,
+                          measured.byteCount == original.byteCount else { throw CoreError.invalidContract }
+                } else {
+                    let attrs = try input.url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey])
+                    guard attrs.isRegularFile == true, attrs.isSymbolicLink != true,
+                          attrs.fileSize.map(Int64.init) == original.byteCount else { throw CoreError.invalidContract }
+                }
+                guard input.byteCount == original.byteCount,
                       let descriptor = recipe.resources.first(where: { $0.originalContent == original }) else { throw CoreError.invalidContract }
                 let base = completedBytes
                 let phase: @Sendable (UploadPhase) -> Void = { value in
                     if case .sending(let bytes, _) = value { pump.offer(base + bytes, total) }
                 }
-                let preparation = try await session.prepareVerifiedUpload(file: input.url, filename: descriptor.originalFilename,
-                    modified: recipe.metadata.creationDate ?? recipe.metadata.modificationDate,
-                    hash: ProviderSupport.hex(original.sha1, count: 20), byteCount: original.byteCount,
-                    stillHash: inputs.count == 2 && index == 1 ? ProviderSupport.hex(resource.originals[0].sha1, count: 20) : nil, phase: phase, context: ProviderSupport.context(job, resource))
+                let preparation: UploadPreparation
+                if inputs.count == 1 {
+                    let prepared = try await session.startVerifiedUpload(file: input.url, filename: descriptor.originalFilename,
+                        modified: recipe.metadata.creationDate ?? recipe.metadata.modificationDate,
+                        hash: ProviderSupport.hex(original.sha1, count: 20), byteCount: original.byteCount,
+                        stillHash: nil, phase: phase, context: ProviderSupport.context(job, resource))
+                    preparation = .ready(prepared)
+                } else {
+                    preparation = try await session.prepareVerifiedUpload(file: input.url, filename: descriptor.originalFilename,
+                        modified: recipe.metadata.creationDate ?? recipe.metadata.modificationDate,
+                        hash: ProviderSupport.hex(original.sha1, count: 20), byteCount: original.byteCount,
+                        stillHash: index == 1 ? ProviderSupport.hex(resource.originals[0].sha1, count: 20) : nil, phase: phase, context: ProviderSupport.context(job, resource))
+                }
                 switch preparation {
                 case .alreadyBackedUp(let key):
                     state.mediaKeys[index] = key
@@ -419,7 +447,7 @@ actor GooglePhotosProviderAdapter: ProviderAdapter {
                     try await save(job.id, job.destination, resource, transferID, .transferring, state)
                     try Task.checkCancellation()
                     didStartTransfer = true
-                    if inputs.count == 1, job.plan.resources.count == 1, input.byteCount <= Self.queueBytes,
+                    if inputs.count == 1, job.plan.resources.count == 1, input.byteCount <= effectiveQueueBytes,
                        background?.continuesAfterProcessExit == true {
                         try await session.submit(prepared: prepared, file: input.url, transferID: transferID)
                         await pump.stop()
@@ -612,5 +640,110 @@ actor GooglePhotosProviderAdapter: ProviderAdapter {
             return .destinationBlocked(safe, resumeAt: (error as? SafeProviderFailure)?.retryAfter)
         }
         return .unknown(safe)
+    }
+}
+
+extension GooglePhotosProviderAdapter {
+    /// Commits already-completed background transfers without pausing the lane
+    /// or issuing an extra validateReadAccess() RPC. Falls back to full recovery
+    /// if any transfer failed, journal is unreadable, or destination is unverified.
+    func finalizeCompletedTransfers() async -> FinalizeOutcome {
+        guard !busy else { return .busy }
+        guard let background else { return .idle }
+        busy = true; defer { busy = false }
+        do {
+            guard let selected = try await ledger.selectedDestination(.google),
+                  self.destination?.id == selected.id else { return .needsRecovery }
+            let retained = try await ledger.retainedTransfers(destinationID: selected.id, limit: 8)
+            guard !retained.isEmpty else { return .idle }
+            let inventory = try await background.inventories(Set(retained.map(\.id)))
+            var settledCount = 0
+            var needsRecovery = false
+            for transfer in retained {
+                guard let status = inventory[transfer.id] else { needsRecovery = true; continue }
+                switch status {
+                case .active:
+                    continue
+                case .failed, .unavailable, .absent:
+                    needsRecovery = true
+                    continue
+                case .completed(let result):
+                    guard let checkpoint = try await ledger.providerCheckpoint(destinationID: selected.id, tag: transfer.resource.tag),
+                          checkpoint.transferID == transfer.id, checkpoint.jobID == transfer.job.id,
+                          checkpoint.phase == .transferring, !checkpoint.inputsTerminal else {
+                        needsRecovery = true
+                        continue
+                    }
+                    var state = try decoded(checkpoint, resource: transfer.resource)
+                    guard state.prepared.count == transfer.resource.originals.count,
+                          state.mediaKeys.count == transfer.resource.originals.count,
+                          let index = state.prepared.indices.first(where: { state.prepared[$0] != nil && state.mediaKeys[$0] == nil }),
+                          let prepared = state.prepared[index],
+                          prepared.byteCount == transfer.resource.originals[index].byteCount,
+                          prepared.hash == (try ProviderSupport.hex(transfer.resource.originals[index].sha1, count: 20)),
+                          prepared.uploadURL.scheme == "https", prepared.uploadURL.host == "photos.googleapis.com" else {
+                        needsRecovery = true
+                        continue
+                    }
+                    let received: PreparedUpload
+                    do { received = try await session.recoveredTransfer(prepared, result: result) }
+                    catch {
+                        let safe = ProviderSupport.safe(error, domain: .google)
+                        try await save(transfer.job.id, selected, transfer.resource, transfer.id,
+                            state.mediaKeys.contains(where: { $0 != nil }) ? .partial : .rejected, state)
+                        try await ledger.failAttempt(jobID: transfer.job.id,
+                            failure: UploadFailure(safe, disposition: ProviderSupport.disposition(safe), acceptance: .definitelyNotAccepted,
+                                retryAfter: (error as? SafeProviderFailure)?.retryAfter),
+                            resourceID: transfer.resource.id, transferID: transfer.id)
+                        try await files.transportFinished(transfer.id); await background.forget(transferID: transfer.id)
+                        settledCount += 1
+                        if ProviderSupport.blocksDestination(error, domain: .google) || error is CancellationError { return .needsRecovery }
+                        continue
+                    }
+                    state.prepared[index] = received; state.commitIndex = index
+                    state.didUpload = true
+                    try reserveCommit(&state, index: index, count: transfer.resource.originals.count)
+                    try await save(transfer.job.id, selected, transfer.resource, transfer.id, .committing, state)
+                    do {
+                        let outcome = try await session.commit(prepared: received, useQuota: false, saver: false,
+                            pairedStillHash: transfer.resource.originals.count == 2 && index == 1 ? ProviderSupport.hex(transfer.resource.originals[0].sha1, count: 20) : nil,
+                            phase: { _ in }, context: ProviderSupport.context(transfer.job, transfer.resource))
+                        state.mediaKeys[index] = outcome.mediaKey; state.commitIndex = nil
+                    } catch {
+                        let safe = ProviderSupport.safe(error, domain: .google)
+                        let notSubmitted = (error as? SafeProviderFailure)?.commitNotSubmitted == true
+                        if notSubmitted { releaseCommit(&state, index: index); state.commitIndex = nil }
+                        let failurePhase: ProviderCheckpointPhase = notSubmitted
+                            ? (state.mediaKeys.contains(where: { $0 != nil }) ? .partial : .rejected) : .uncertain
+                        try await save(transfer.job.id, selected, transfer.resource, transfer.id, failurePhase, state)
+                        try await ledger.failAttempt(jobID: transfer.job.id,
+                            failure: UploadFailure(safe, disposition: ProviderSupport.disposition(safe),
+                                acceptance: notSubmitted ? .definitelyNotAccepted : .unknown,
+                                retryAfter: (error as? SafeProviderFailure)?.retryAfter, didStartTransfer: notSubmitted),
+                            resourceID: transfer.resource.id, transferID: transfer.id)
+                        try await files.transportFinished(transfer.id); await background.forget(transferID: transfer.id)
+                        settledCount += 1
+                        if ProviderSupport.blocksDestination(error, domain: .google) || error is CancellationError { return .needsRecovery }
+                        continue
+                    }
+                    state.prepared[index] = nil; state.didUpload = true
+                    if let receipt = try acceptedReceipt(selected, transfer.resource, state) {
+                        try await save(transfer.job.id, selected, transfer.resource, transfer.id, .confirmed, state)
+                        try await ledger.confirm(receipt, jobID: transfer.job.id, resourceID: transfer.resource.id)
+                    } else {
+                        try await save(transfer.job.id, selected, transfer.resource, transfer.id, .partial, state)
+                        needsRecovery = true
+                    }
+                    try await files.transportFinished(transfer.id)
+                    await background.forget(transferID: transfer.id)
+                    try await ledger.wakeWaiting(destinationID: selected.id)
+                    settledCount += 1
+                }
+            }
+            if needsRecovery { return .needsRecovery }
+            return settledCount > 0 ? .confirmed(settledCount) : .idle
+        } catch {
+            return .needsRecovery
+        }
     }
 }

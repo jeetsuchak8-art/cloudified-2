@@ -38,7 +38,7 @@ final class BackgroundFileUploadTransport: NSObject, FileUploadTransport, URLSes
         self.root = root.appendingPathComponent("google-transfers", isDirectory: true)
         try StorageLayout.prepareDirectory(self.root, fileManager: .default)
         continuesAfterProcessExit = !AppRuntime.isHosted
-        identifier = (Bundle.main.bundleIdentifier ?? "com.vorynlabs.cloudified") + ".original-upload"
+        identifier = (Bundle.main.bundleIdentifier ?? "com.vorynlabs.cloudified2") + ".original-upload"
         let stream = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
         events = stream.stream; eventSink = stream.continuation
         let progress = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
@@ -56,7 +56,7 @@ final class BackgroundFileUploadTransport: NSObject, FileUploadTransport, URLSes
         let config = URLSessionConfiguration.ephemeral
         #endif
         config.waitsForConnectivity = true; config.timeoutIntervalForResource = 7 * 24 * 3600
-        config.timeoutIntervalForRequest = 120; config.httpMaximumConnectionsPerHost = 1
+        config.timeoutIntervalForRequest = 120; config.httpMaximumConnectionsPerHost = 4
         config.urlCache = nil; config.httpCookieStorage = nil; config.httpShouldSetCookies = false
         config.urlCredentialStorage = nil
         let queue = OperationQueue(); queue.maxConcurrentOperationCount = 1

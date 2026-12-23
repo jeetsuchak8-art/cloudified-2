@@ -412,7 +412,7 @@ public actor BackupEngine {
             // Returning cancels and joins the structured child immediately on
             // failure; recovery must not wait for an unrelated original export.
             if case .failed = outcome { return }
-            if case .submitted = outcome { return }
+            if case .submitted = outcome { _ = await prefetched; return }
             _ = await prefetched
         }
     }
